@@ -1,5 +1,5 @@
 ---
-description: Her tamamlanan adımda değişiklikleri GitHub'a gönder
+description: Her tamamlanan adımda değişiklikleri ayrı bir dala gönder
 alwaysApply: true
 ---
 
@@ -8,8 +8,9 @@ alwaysApply: true
 Bir adım bittiğinde ve çalışma ağacında değişiklik varsa:
 
 1. `git status` ve `git diff` ile eklenen dosyalara bak. `.env`, kimlik bilgisi ve `*.db` dosyalarını ekleme.
-2. Değişiklikleri kısa bir mesajla commit et.
-3. `main` dalını mevcut `origin` uzak deposuna push et.
-4. Kullanıcıya depo adresini yaz.
+2. `main` üzerindeysen önce işe uygun adlı yeni bir dal aç.
+3. `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` ve `cargo test --locked` geçmeli.
+4. Değişiklikleri kısa bir mesajla commit et ve dalı `origin` uzak deposuna push et.
+5. Kullanıcıya dal adını yaz ve pull request açmak isteyip istemediğini sor.
 
-Force push yapma. `origin` yoksa yeni depo açmadan önce kullanıcıya sor.
+`main` dalına doğrudan push yapma. Force push yapma. `origin` yoksa yeni depo açmadan önce kullanıcıya sor.
