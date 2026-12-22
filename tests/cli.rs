@@ -68,6 +68,8 @@ fn serve(mut stream: TcpStream, hits: &Hits) {
         ),
         "/a,b" => ("200 OK", html, b"<title>comma</title>".to_vec()),
         "/redirect" => ("302 Found", "Location: /ok\r\n", Vec::new()),
+        "/to-blocked" => ("302 Found", "Location: /a,b\r\n", Vec::new()),
+        "/loop" => ("302 Found", "Location: /loop\r\n", Vec::new()),
         "/flaky" if earlier == 0 => ("503 Service Unavailable", "Retry-After: 0\r\n", Vec::new()),
         "/flaky" => ("200 OK", html, b"<title>recovered</title>".to_vec()),
         "/pdf" => (
@@ -287,6 +289,29 @@ fn robots_rules_apply_only_when_requested() {
     assert!(stderr(&output).contains("robots.txt"));
     let allowed = dir.run(&["--url", &site.url("/ok"), "--respect-robots"]);
     assert!(allowed.status.success(), "{}", stderr(&allowed));
+}
+
+#[test]
+fn every_redirect_hop_obeys_delay_and_robots() {
+    let (site, dir) = (Site::start(), Workdir::new());
+    let start = Instant::now();
+    let output = dir.run(&["--url", &site.url("/redirect"), "--delay", "300"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(start.elapsed() >= Duration::from_millis(300));
+
+    let output = dir.run(&["--url", &site.url("/to-blocked"), "--respect-robots"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("robots.txt"));
+    assert!(!site.hits().contains(&"/a,b".to_string()));
+}
+
+#[test]
+fn redirect_loops_end() {
+    let (site, dir) = (Site::start(), Workdir::new());
+    let output = dir.run(&["--url", &site.url("/loop")]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("redirects"));
+    assert_eq!(site.hits().len(), 11);
 }
 
 #[test]

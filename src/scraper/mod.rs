@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context};
 use futures_util::stream::{self, Stream, StreamExt};
-use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
+use reqwest::header::{CONTENT_TYPE, LOCATION, RETRY_AFTER};
+use reqwest::redirect::Policy;
 use reqwest::{Client, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +22,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const PARSE_TIMEOUT: Duration = Duration::from_secs(10);
 const FIRST_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+const MAX_REDIRECTS: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Page {
@@ -41,7 +43,9 @@ pub struct Options {
 }
 
 pub struct Scraper {
+    /// Does not follow redirects: each hop must pass the limiter and robots.txt.
     client: Client,
+    robots_client: Client,
     options: Options,
     limiter: HostLimiter,
     robots: RobotsCache,
@@ -72,13 +76,9 @@ impl Failure {
 
 impl Scraper {
     pub fn new(options: Options) -> Result<Self> {
-        let client = Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .context("failed to build HTTP client")?;
         Ok(Self {
-            client,
+            client: http_client(Policy::none())?,
+            robots_client: http_client(Policy::default())?,
             limiter: HostLimiter::new(options.delay),
             robots: RobotsCache::default(),
             options,
@@ -98,7 +98,6 @@ impl Scraper {
 
     async fn fetch(&self, url: &str) -> Result<Page> {
         let target = urls::parse_target(url)?;
-        self.check_robots(&target).await?;
 
         let mut attempt = 0;
         loop {
@@ -115,14 +114,7 @@ impl Scraper {
     }
 
     async fn try_fetch(&self, target: &Url) -> std::result::Result<Page, Failure> {
-        self.limiter.wait(target).await;
-        let response = self
-            .client
-            .get(target.clone())
-            .send()
-            .await
-            .map_err(Failure::from_request)?;
-
+        let response = self.follow(target).await?;
         let final_url = page_url(response.url());
         let status = response.status();
         if !status.is_success() {
@@ -132,9 +124,6 @@ impl Scraper {
             } else {
                 Failure::Permanent(error)
             });
-        }
-        if final_url.as_str() != page_url(target).as_str() {
-            self.check_robots(&final_url).await?;
         }
 
         let content_type = response
@@ -157,14 +146,69 @@ impl Scraper {
         Ok(page)
     }
 
+    /// Requests the page and follows redirects until another kind of response arrives.
+    async fn follow(&self, target: &Url) -> std::result::Result<Response, Failure> {
+        let mut url = target.clone();
+        for _ in 0..=MAX_REDIRECTS {
+            self.check_robots(&url).await?;
+            self.limiter.wait(&url).await;
+            let response = self
+                .client
+                .get(url.clone())
+                .send()
+                .await
+                .map_err(Failure::from_request)?;
+            match redirect_target(&response, &url)? {
+                Some(next) => url = next,
+                None => return Ok(response),
+            }
+        }
+        Err(anyhow!("more than {MAX_REDIRECTS} redirects").into())
+    }
+
     async fn check_robots(&self, url: &Url) -> Result<()> {
         if self.options.respect_robots
-            && !self.robots.allows(&self.client, &self.limiter, url).await
+            && !self
+                .robots
+                .allows(&self.robots_client, &self.limiter, url)
+                .await
         {
             anyhow::bail!("blocked by robots.txt: {}", page_url(url));
         }
         Ok(())
     }
+}
+
+fn http_client(redirects: Policy) -> Result<Client> {
+    Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(REQUEST_TIMEOUT)
+        .redirect(redirects)
+        .build()
+        .context("failed to build HTTP client")
+}
+
+/// Returns the next address when the response is a redirect.
+fn redirect_target(response: &Response, current: &Url) -> Result<Option<Url>> {
+    if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return Ok(None);
+    }
+    let Some(location) = response.headers().get(LOCATION) else {
+        return Ok(None);
+    };
+    let location = String::from_utf8_lossy(location.as_bytes());
+    let mut next = current
+        .join(&location)
+        .context("invalid redirect address")?;
+    if !urls::is_http(&next) {
+        anyhow::bail!("redirect to an unsupported URL scheme: {}", next.scheme());
+    }
+    // Credentials stay with their own site and never reach another one.
+    if next.origin() == current.origin() && next.username().is_empty() {
+        let _ = next.set_username(current.username());
+        let _ = next.set_password(current.password());
+    }
+    Ok(Some(next))
 }
 
 /// The URL that identifies a page: no fragment and no credentials.
