@@ -1,56 +1,88 @@
 use std::collections::HashSet;
 
+use anyhow::Context;
+use reqwest::Url;
+
 use crate::error::Result;
 
-/// Splits comma-separated values, trims whitespace, and keeps the first copy of each URL.
-pub fn parse_url_list(values: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<String> {
-    let mut seen = HashSet::new();
+/// Splits a `--url` value at each comma that is followed by a new `http(s)://` URL,
+/// so commas inside a URL survive.
+pub fn split_url_list(value: &str) -> Vec<String> {
     let mut urls = Vec::new();
-    for value in values {
-        for part in value.as_ref().split(',') {
-            push_unique(&mut seen, &mut urls, part);
+    let mut start = 0;
+    for (comma, _) in value.match_indices(',') {
+        if starts_with_http_scheme(value[comma + 1..].trim_start()) {
+            urls.push(&value[start..comma]);
+            start = comma + 1;
         }
     }
-    urls
+    urls.push(&value[start..]);
+    urls.into_iter()
+        .map(|url| url.trim().trim_end_matches(',').to_string())
+        .filter(|url| !url.is_empty())
+        .collect()
 }
 
-/// Reads one URL per line. Blank lines and `#` comments are ignored.
+/// Reads one URL per line. Blank lines, `#` comments, and a leading BOM are ignored.
 pub fn parse_url_file(contents: &str) -> Vec<String> {
-    let lines = contents.lines().filter_map(|line| {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            None
-        } else {
-            Some(line.to_string())
-        }
-    });
-    parse_url_list(lines)
+    contents
+        .strip_prefix('\u{feff}')
+        .unwrap_or(contents)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_string)
+        .collect()
 }
 
-pub fn gather_urls(cli_urls: &[String], file_contents: Option<&str>) -> Result<Vec<String>> {
-    let mut urls = parse_url_list(cli_urls);
-    if let Some(contents) = file_contents {
-        let mut seen: HashSet<String> = urls.iter().cloned().collect();
-        for url in parse_url_file(contents) {
-            if seen.insert(url.clone()) {
-                urls.push(url);
-            }
-        }
-    }
-    if urls.is_empty() {
-        anyhow::bail!("provide at least one URL via --url or --file");
-    }
-    Ok(urls)
+/// Merges both sources and keeps the first copy of each page. URLs that differ only
+/// in their fragment are the same page.
+pub fn gather_urls(cli_urls: &[String], file_contents: Option<&str>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    cli_urls
+        .iter()
+        .flat_map(|value| split_url_list(value))
+        .chain(file_contents.map(parse_url_file).unwrap_or_default())
+        .filter(|url| {
+            let key = parse_target(url).map_or_else(|_| url.clone(), String::from);
+            seen.insert(key)
+        })
+        .collect()
 }
 
-fn push_unique(seen: &mut HashSet<String>, urls: &mut Vec<String>, value: &str) {
-    let value = value.trim();
-    if value.is_empty() {
-        return;
+/// Parses a page URL, drops its fragment, and accepts only http and https.
+pub fn parse_target(value: &str) -> Result<Url> {
+    let mut url = Url::parse(value)
+        .context("invalid URL (a full address such as https://example.com is required)")?;
+    if !is_http(&url) {
+        anyhow::bail!("unsupported URL scheme: only http and https are supported");
     }
-    if seen.insert(value.to_string()) {
-        urls.push(value.to_string());
+    url.set_fragment(None);
+    Ok(url)
+}
+
+pub fn is_http(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+}
+
+/// Hides `user:password@` so credentials never reach messages.
+pub fn redact(value: &str) -> String {
+    let start = value.find("://").map_or(0, |index| index + 3);
+    let end = value[start..]
+        .find(['/', '?', '#'])
+        .map_or(value.len(), |index| start + index);
+    match value[start..end].rfind('@') {
+        Some(at) => format!("{}***{}", &value[..start], &value[start + at..]),
+        None => value.to_string(),
     }
+}
+
+fn starts_with_http_scheme(value: &str) -> bool {
+    ["http://", "https://"].iter().any(|scheme| {
+        value
+            .get(..scheme.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+    })
 }
 
 #[cfg(test)]
@@ -58,50 +90,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_url_list_splits_trims_and_keeps_the_first_copy() {
-        let urls = parse_url_list([
-            " https://example.com/a , https://example.com/b ",
-            "https://example.com/b",
-            "https://example.com/c",
-        ]);
+    fn split_url_list_splits_only_before_a_new_url() {
         assert_eq!(
-            urls,
-            vec![
-                "https://example.com/a".to_string(),
-                "https://example.com/b".to_string(),
-                "https://example.com/c".to_string(),
-            ]
+            split_url_list(" https://example.com/a,b , HTTPS://example.com/c,"),
+            ["https://example.com/a,b", "HTTPS://example.com/c"]
         );
+        assert!(split_url_list(" , ").is_empty());
     }
 
     #[test]
-    fn parse_url_file_skips_blank_lines_and_comments() {
-        let contents = "\n# comment\nhttps://example.com/a, https://example.com/b\n\n  https://example.com/a\n";
+    fn parse_url_file_skips_bom_blank_lines_and_comments() {
+        let contents =
+            "\u{feff}https://example.com/a,b\r\n\n# comment\n  https://example.com/c  \n";
         assert_eq!(
             parse_url_file(contents),
-            vec![
-                "https://example.com/a".to_string(),
-                "https://example.com/b".to_string(),
-            ]
+            ["https://example.com/a,b", "https://example.com/c"]
         );
     }
 
     #[test]
-    fn gather_urls_merges_flags_and_file_without_duplicates() {
-        let cli = vec!["https://example.com/a".to_string()];
-        let file = "https://example.com/a\nhttps://example.com/b\n";
+    fn gather_urls_merges_sources_and_ignores_fragments() {
+        let cli = ["https://example.com/a#one,https://example.com/a#two".to_string()];
+        let file = "https://example.com/a\nhttps://example.com/b\nnot-a-url\nnot-a-url\n";
         assert_eq!(
-            gather_urls(&cli, Some(file)).unwrap(),
-            vec![
-                "https://example.com/a".to_string(),
-                "https://example.com/b".to_string(),
+            gather_urls(&cli, Some(file)),
+            [
+                "https://example.com/a#one",
+                "https://example.com/b",
+                "not-a-url"
             ]
         );
     }
 
     #[test]
-    fn gather_urls_requires_at_least_one_url() {
-        let error = gather_urls(&[], Some("# nothing\n\n")).unwrap_err();
-        assert!(error.to_string().contains("--url"));
+    fn parse_target_requires_http() {
+        assert!(parse_target("example.com").is_err());
+        assert!(parse_target("file:///etc/passwd").is_err());
+        assert_eq!(
+            parse_target("https://example.com/#x").unwrap().as_str(),
+            "https://example.com/"
+        );
+    }
+
+    #[test]
+    fn redact_hides_credentials_only() {
+        assert_eq!(redact("https://u:p@ex.com/a@b"), "https://***@ex.com/a@b");
+        assert_eq!(redact("https://ex.com/a@b"), "https://ex.com/a@b");
+        assert_eq!(redact("u:p@ex.com"), "***@ex.com");
     }
 }

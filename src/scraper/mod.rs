@@ -1,21 +1,26 @@
-use std::collections::HashSet;
-use std::sync::LazyLock;
+mod html;
+mod limiter;
+mod robots;
+
 use std::time::Duration;
 
-use anyhow::Context;
-use futures_util::stream::{self, StreamExt};
-use scraper::{Html, Node, Selector};
+use anyhow::{anyhow, Context};
+use futures_util::stream::{self, Stream, StreamExt};
+use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
+use reqwest::{Client, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{ErrorContext, Result};
+use crate::error::Result;
+use crate::urls;
+use limiter::HostLimiter;
+use robots::RobotsCache;
 
-const USER_AGENT: &str = concat!("FastScout/", env!("CARGO_PKG_VERSION"));
+pub(crate) const USER_AGENT: &str = concat!("FastScout/", env!("CARGO_PKG_VERSION"));
 
-static TITLE_SELECTOR: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("title").expect("valid CSS selector"));
-
-static LINK_SELECTOR: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("a[href]").expect("valid CSS selector"));
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const PARSE_TIMEOUT: Duration = Duration::from_secs(10);
+const FIRST_BACKOFF: Duration = Duration::from_millis(500);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Page {
@@ -25,140 +30,172 @@ pub struct Page {
     pub links: Vec<String>,
 }
 
-pub async fn fetch_pages(urls: &[String], concurrency: usize) -> Result<Vec<Page>> {
-    let client = http_client()?;
-    let limit = concurrency.max(1);
-    let results = stream::iter(urls.iter().cloned())
-        .map(|url| {
-            let client = client.clone();
-            async move { fetch_page_with(&client, &url).await }
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub concurrency: usize,
+    pub max_bytes: usize,
+    pub retries: u32,
+    /// Minimum time between two requests to the same host.
+    pub delay: Duration,
+    pub respect_robots: bool,
+}
+
+pub struct Scraper {
+    client: Client,
+    options: Options,
+    limiter: HostLimiter,
+    robots: RobotsCache,
+}
+
+enum Failure {
+    Temporary(anyhow::Error, Option<Duration>),
+    Permanent(anyhow::Error),
+}
+
+impl From<anyhow::Error> for Failure {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Permanent(error)
+    }
+}
+
+impl Failure {
+    fn from_request(error: reqwest::Error) -> Self {
+        let temporary = error.is_connect() || error.is_timeout();
+        let error = anyhow::Error::new(error);
+        if temporary {
+            Self::Temporary(error, None)
+        } else {
+            Self::Permanent(error)
+        }
+    }
+}
+
+impl Scraper {
+    pub fn new(options: Options) -> Result<Self> {
+        let client = Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .context("failed to build HTTP client")?;
+        Ok(Self {
+            client,
+            limiter: HostLimiter::new(options.delay),
+            robots: RobotsCache::default(),
+            options,
         })
-        .buffered(limit)
-        .collect::<Vec<_>>()
-        .await;
-
-    results.into_iter().collect()
-}
-
-fn http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(Duration::from_secs(30))
-        .build()
-        .context("failed to build HTTP client")
-}
-
-async fn fetch_page_with(client: &reqwest::Client, url: &str) -> Result<Page> {
-    let target = reqwest::Url::parse(url).scrape_context(url)?;
-    let response = client.get(target).send().await.scrape_context(url)?;
-    let final_url = response.url().clone();
-    let status = response.status();
-    if !status.is_success() {
-        anyhow::bail!("HTTP {status} — {final_url}");
     }
 
-    let body = response.text().await.scrape_context(url)?;
-    let document = Html::parse_document(&body);
+    /// Fetches every URL and yields one result per URL, in input order.
+    pub fn fetch_all<'a>(&'a self, urls: &'a [String]) -> impl Stream<Item = Result<Page>> + 'a {
+        stream::iter(urls)
+            .map(move |url| async move {
+                self.fetch(url)
+                    .await
+                    .with_context(|| format!("failed to fetch page: {}", urls::redact(url)))
+            })
+            .buffered(self.options.concurrency.max(1))
+    }
 
-    Ok(Page {
-        url: final_url.to_string(),
-        title: extract_title(&document),
-        text: visible_text(&document),
-        links: extract_links(&document, &final_url),
-    })
-}
+    async fn fetch(&self, url: &str) -> Result<Page> {
+        let target = urls::parse_target(url)?;
+        self.check_robots(&target).await?;
 
-fn extract_title(document: &Html) -> Option<String> {
-    document
-        .select(&TITLE_SELECTOR)
-        .next()
-        .map(|node| collapse_whitespace(&node.text().collect::<String>()))
-        .filter(|title| !title.is_empty())
-}
-
-fn visible_text(document: &Html) -> String {
-    let mut parts = Vec::new();
-    for node in document.tree.root().descendants() {
-        let Some(text) = node.value().as_text() else {
-            continue;
-        };
-        let hidden = node.ancestors().any(|ancestor| {
-            matches!(ancestor.value(), Node::Element(element) if is_hidden(element.name()))
-        });
-        if hidden {
-            continue;
-        }
-        let cleaned = collapse_whitespace(text);
-        if !cleaned.is_empty() {
-            parts.push(cleaned);
+        let mut attempt = 0;
+        loop {
+            match self.try_fetch(&target).await {
+                Ok(page) => return Ok(page),
+                Err(Failure::Temporary(_, retry_after)) if attempt < self.options.retries => {
+                    let backoff = FIRST_BACKOFF.saturating_mul(2_u32.saturating_pow(attempt));
+                    tokio::time::sleep(retry_after.unwrap_or(backoff).min(MAX_BACKOFF)).await;
+                    attempt += 1;
+                }
+                Err(Failure::Temporary(error, _) | Failure::Permanent(error)) => return Err(error),
+            }
         }
     }
-    parts.join("\n")
-}
 
-fn is_hidden(name: &str) -> bool {
-    matches!(
-        name,
-        "script" | "style" | "noscript" | "template" | "svg" | "head" | "title"
-    )
-}
+    async fn try_fetch(&self, target: &Url) -> std::result::Result<Page, Failure> {
+        self.limiter.wait(target).await;
+        let response = self
+            .client
+            .get(target.clone())
+            .send()
+            .await
+            .map_err(Failure::from_request)?;
 
-fn extract_links(document: &Html, base: &reqwest::Url) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut links = Vec::new();
+        let final_url = page_url(response.url());
+        let status = response.status();
+        if !status.is_success() {
+            let error = anyhow!("HTTP {status} — {final_url}");
+            return Err(if is_temporary(status) {
+                Failure::Temporary(error, retry_after(&response))
+            } else {
+                Failure::Permanent(error)
+            });
+        }
+        if final_url.as_str() != page_url(target).as_str() {
+            self.check_robots(&final_url).await?;
+        }
 
-    for anchor in document.select(&LINK_SELECTOR) {
-        let Some(href) = anchor.value().attr("href") else {
-            continue;
-        };
-        let href = href.trim();
-        if href.is_empty()
-            || href.starts_with('#')
-            || href.starts_with("javascript:")
-            || href.starts_with("mailto:")
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
+        if let Some(value) = &content_type {
+            if !html::is_html(value) {
+                return Err(anyhow!("not an HTML page (Content-Type: {value})").into());
+            }
+        }
+
+        let body = read_body(response, self.options.max_bytes).await?;
+        // Parsing is CPU work: keep it off the threads that drive the network.
+        let page = tokio::task::spawn_blocking(move || {
+            html::parse_page(&body, content_type.as_deref(), &final_url, PARSE_TIMEOUT)
+        })
+        .await
+        .context("HTML parser stopped unexpectedly")??;
+        Ok(page)
+    }
+
+    async fn check_robots(&self, url: &Url) -> Result<()> {
+        if self.options.respect_robots
+            && !self.robots.allows(&self.client, &self.limiter, url).await
         {
-            continue;
+            anyhow::bail!("blocked by robots.txt: {}", page_url(url));
         }
-        let Ok(absolute) = base.join(href) else {
-            continue;
-        };
-        let value = absolute.to_string();
-        if seen.insert(value.clone()) {
-            links.push(value);
-        }
+        Ok(())
     }
-    links
 }
 
-fn collapse_whitespace(value: &str) -> String {
-    value.split_whitespace().collect::<Vec<_>>().join(" ")
+/// The URL that identifies a page: no fragment and no credentials.
+fn page_url(url: &Url) -> Url {
+    let mut url = url.clone();
+    url.set_fragment(None);
+    // These only fail for URLs without a host, which http(s) URLs always have.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+fn is_temporary(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 429 | 502 | 503 | 504)
+}
 
-    #[test]
-    fn visible_text_omits_head_and_keeps_title_separate() {
-        let document = Html::parse_document(
-            "<html><head><title>Başlık</title><meta name=\"d\" content=\"gizli\"><style>body{}</style></head><body><p>Görünen</p><script>alert(1)</script></body></html>",
-        );
-        assert_eq!(visible_text(&document), "Görünen");
-        assert_eq!(extract_title(&document).as_deref(), Some("Başlık"));
-    }
+fn retry_after(response: &Response) -> Option<Duration> {
+    let value = response.headers().get(RETRY_AFTER)?.to_str().ok()?;
+    value.trim().parse().ok().map(Duration::from_secs)
+}
 
-    #[test]
-    fn extract_links_resolves_against_the_given_base() {
-        let document = Html::parse_document(
-            r##"<a href="/a">A</a><a href="b">B</a><a href="#x">C</a><a href="mailto:a@b.c">D</a>"##,
-        );
-        let base = reqwest::Url::parse("https://www.example.com/dir/page").unwrap();
-        assert_eq!(
-            extract_links(&document, &base),
-            vec![
-                "https://www.example.com/a".to_string(),
-                "https://www.example.com/dir/b".to_string(),
-            ]
-        );
+async fn read_body(
+    mut response: Response,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, Failure> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(Failure::from_request)? {
+        if body.len() + chunk.len() > max_bytes {
+            return Err(anyhow!("page is larger than the {max_bytes} byte limit").into());
+        }
+        body.extend_from_slice(&chunk);
     }
+    Ok(body)
 }
